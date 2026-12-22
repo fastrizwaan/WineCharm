@@ -11,6 +11,7 @@ import time
 import urllib.request
 import json
 import shlex
+import tarfile
 from pathlib import Path
 from datetime import datetime, timedelta
 from gettext import gettext as _
@@ -145,10 +146,14 @@ def update_runner_path_in_script(self, script_path, new_runner):
     except Exception as e:
         print(f"Error updating script path: {e}")
         
-def change_runner(self, script, script_key, *args):
+def change_runner(self, script, script_key, *args, preselect_runner=None):
     self.print_method_name()
     """
     Display a dialog to change the runner for the given script.
+
+    preselect_runner: path to a runner's wine binary (e.g. one just downloaded)
+    to select initially instead of the script's current runner. Nothing is
+    saved unless the user presses OK.
     """
     self.selected_script = script
     self.selected_script_key = script_key
@@ -184,12 +189,16 @@ def change_runner(self, script, script_key, *args):
     if current_runner:
         current_runner = os.path.abspath(os.path.expanduser(current_runner))
 
-    # Set initial selection
-    runner_paths = [path for _, path in all_runners]
-    try:
-        selected_index = runner_paths.index(current_runner)
-    except ValueError:
-        selected_index = 0  # Fallback to first item if not found
+    # Set initial selection: a just-downloaded runner wins over the current one
+    runner_paths = [os.path.realpath(path) if path else path for _, path in all_runners]
+    selected_index = 0  # Fallback to first item if not found
+    for candidate in (preselect_runner, current_runner):
+        if not candidate:
+            continue
+        candidate = os.path.realpath(os.path.expanduser(str(candidate)))
+        if candidate in runner_paths:
+            selected_index = runner_paths.index(candidate)
+            break
 
     dropdown.set_selected(selected_index)
 
@@ -295,13 +304,14 @@ def on_download_runner_clicked(self, dialog):
     # Pass the callback method to handle the completion
     self.on_settings_download_runner_clicked(callback=self.on_runner_download_complete)
 
-def on_runner_download_complete(self):
+def on_runner_download_complete(self, downloaded_runners=None):
     """
     Callback method to handle the completion of the runner download.
-    Reopens the change_runner dialog.
+    Reopens the change_runner dialog with the newly downloaded runner selected.
     """
+    preselect = downloaded_runners[-1] if downloaded_runners else None
     # Reopen the change_runner dialog after the download complete dialog is closed
-    self.change_runner(self.selected_script, self.selected_script_key)
+    self.change_runner(self.selected_script, self.selected_script_key, preselect_runner=preselect)
 
 def get_system_wine(self):
     self.print_method_name()
@@ -337,11 +347,14 @@ def show_no_runners_available_dialog(self):
     
     dialog.present(self.window)
         
-def set_default_runner(self, action=None):
+def set_default_runner(self, action=None, preselect_runner=None):
     self.print_method_name()
     """
     Display a dialog to set the default runner for the application.
-    Updates the Settings.yaml file.
+    Updates the Settings.yaml file (only when the user presses OK).
+
+    preselect_runner: path to a runner's wine binary (e.g. one just downloaded)
+    to select initially instead of the current default.
     """
     # Gather valid runners
     all_runners = self.get_valid_runners(self.runners_dir, is_bundled=False)
@@ -357,7 +370,9 @@ def set_default_runner(self, action=None):
 
     # Get default runner from settings
     settings = self.load_settings()
-    default_runner = os.path.abspath(os.path.expanduser(settings.get('runner', '')))
+    default_runner = settings.get('runner', '') or ''
+    if default_runner:
+        default_runner = os.path.abspath(os.path.expanduser(str(default_runner)))
 
     # Build runner paths list
     runner_paths_in_list = [
@@ -388,8 +403,16 @@ def set_default_runner(self, action=None):
     factory.connect("setup", self._on_dropdown_factory_setup)
     factory.connect("bind", self._on_dropdown_factory_bind)
 
-    # Find selected index
-    selected_index = next((i for i, rp in enumerate(combo_runner_paths) if rp == default_runner), 0)
+    # Find selected index: a just-downloaded runner wins over the current default
+    real_paths = [os.path.realpath(rp) if rp else rp for _, rp in all_runners]
+    selected_index = 0
+    for candidate in (preselect_runner, default_runner):
+        if not candidate:
+            continue
+        candidate = os.path.realpath(os.path.expanduser(str(candidate)))
+        if candidate in real_paths:
+            selected_index = real_paths.index(candidate)
+            break
 
     # Create dropdown with factory
     runner_dropdown = Gtk.DropDown(
@@ -581,14 +604,15 @@ def on_download_runner_clicked_default(self, dialog):
     # Start the download process with the appropriate callback
     self.on_settings_download_runner_clicked(callback=self.on_runner_download_complete_default_runner)
 
-def on_runner_download_complete_default_runner(self):
+def on_runner_download_complete_default_runner(self, downloaded_runners=None):
     self.print_method_name()
     """
     Callback method to handle the completion of the runner download.
-    Reopens the set_default_runner dialog.
+    Reopens the set_default_runner dialog with the newly downloaded runner selected.
     """
+    preselect = downloaded_runners[-1] if downloaded_runners else None
     # Reopen the set_default_runner dialog after the download completes
-    self.set_default_runner()
+    self.set_default_runner(preselect_runner=preselect)
 
 
 
@@ -847,6 +871,7 @@ def download_runners_thread(self, selected_runners, progress_dialog, total_progr
     download_success = True
     current_file = None
     was_cancelled = False
+    downloaded_runners = []  # wine binaries of successfully installed runners
 
     # Throttle UI updates
     last_update_time = 0
@@ -873,7 +898,7 @@ def download_runners_thread(self, selected_runners, progress_dialog, total_progr
             update_progress(f"Downloading {runner['name']} ({idx + 1}/{total_runners})...", 0.0, idx / total_runners)
 
             try:
-                self.download_and_extract_runner(
+                runner_wine = self.download_and_extract_runner(
                     runner['name'],
                     runner['url'],
                     lambda p: update_progress(
@@ -883,21 +908,21 @@ def download_runners_thread(self, selected_runners, progress_dialog, total_progr
                     ),
                     cancel_event
                 )
+                if runner_wine:
+                    downloaded_runners.append(str(runner_wine))
             except Exception as e:
                 download_success = False
                 if "cancelled" in str(e).lower():
                     was_cancelled = True
                     break
                 else:
-                    GLib.idle_add(
-                        lambda: self.show_info_dialog(
-                            _("Download Error"),
-                            _("Failed to download %(runner)s: %(error)s") % {
-                                "runner": runner['name'],
-                                "error": e,
-                            }
-                        )
-                    )
+                    # Format now: 'e' is unbound after the except block and
+                    # 'runner' changes on the next iteration
+                    error_message = _("Failed to download %(runner)s: %(error)s") % {
+                        "runner": runner['name'],
+                        "error": e,
+                    }
+                    GLib.idle_add(self.show_info_dialog, _("Download Error"), error_message)
 
             if total_runners > 1:
                 update_progress(f"Finished {runner['name']}", 1.0, (idx + 1) / total_runners)
@@ -913,10 +938,13 @@ def download_runners_thread(self, selected_runners, progress_dialog, total_progr
             GLib.idle_add(
                 lambda: progress_dialog.close() if progress_dialog.get_mapped() else None
             )
+            # Hand the newly installed runners to the callback so the
+            # reopened dialog can preselect one
+            done_callback = (lambda: callback(list(downloaded_runners))) if callback else None
             GLib.timeout_add(100, lambda: self.show_info_dialog(
                 title,
                 message,
-                callback=callback if callback else None
+                callback=done_callback
             ))
 
         if was_cancelled:
@@ -975,6 +1003,19 @@ def download_and_extract_runner(self, runner_name, download_url, progress_callba
                             progress_callback(progress)
                             last_progress = progress
 
+        # Find the archive's top-level directory (only reads the first member)
+        top_dir = None
+        try:
+            with tarfile.open(runner_tar_path, "r:*") as tar:
+                first = tar.next()
+                if first is not None:
+                    name = first.name
+                    while name.startswith("./"):
+                        name = name[2:]
+                    top_dir = name.split("/", 1)[0] or None
+        except (tarfile.TarError, OSError) as e:
+            print(f"Could not inspect {runner_tar_path}: {e}")
+
         # Extract asynchronously to avoid blocking
         process = subprocess.Popen(
             ["tar", "-xf", str(runner_tar_path), "-C", str(self.runners_dir)],
@@ -986,6 +1027,14 @@ def download_and_extract_runner(self, runner_name, download_url, progress_callba
             raise Exception(f"Extraction failed: {stderr.decode()}")
 
         runner_tar_path.unlink()
+
+        for name in (top_dir, runner_name):
+            if name:
+                wine_bin = self.runners_dir / name / "bin" / "wine"
+                if wine_bin.exists():
+                    return wine_bin
+        print(f"Warning: could not locate bin/wine for downloaded runner {runner_name}")
+        return None
 
     except Exception as e:
         if runner_tar_path.exists():
@@ -1332,7 +1381,7 @@ def process_runner_import(self, steps, dst, backup_dir):
             GLib.idle_add(self.show_initializing_step, step_text)
             step_func()
             GLib.idle_add(self.mark_step_as_done, step_text)
-            GLib.idle_add(lambda: self.progress_bar.set_fraction(index / self.total_steps))
+            GLib.idle_add(lambda i=index: self.progress_bar.set_fraction(i / self.total_steps) if hasattr(self, 'progress_bar') else None)
 
         GLib.idle_add(self.show_info_dialog, _("Success"),
                     _("Runner '%s' imported successfully") % dst.name)
