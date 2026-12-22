@@ -91,7 +91,7 @@ def initialize_template(self, template_dir, callback, arch='win64', new=False):
                 
                 GLib.idle_add(self.mark_step_as_done, step_text)
                 if hasattr(self, 'progress_bar'):
-                    GLib.idle_add(lambda: self.progress_bar.set_fraction(index / self.total_steps))
+                    GLib.idle_add(lambda i=index: self.progress_bar.set_fraction(i / self.total_steps) if hasattr(self, 'progress_bar') else None)
                 
             except subprocess.CalledProcessError as e:
                 print(f"Error initializing template: {e}")
@@ -103,7 +103,7 @@ def initialize_template(self, template_dir, callback, arch='win64', new=False):
             if callback:
                 GLib.idle_add(callback)
             GLib.idle_add(self.hide_processing_spinner)
-            self.disconnect_open_button()
+            GLib.idle_add(self.disconnect_open_button)
             GLib.idle_add(self.reset_ui_after_template_init)
     threading.Thread(target=initialize).start()
 
@@ -519,7 +519,7 @@ def process_template_import(self, steps, dst, backup_dir):
             GLib.idle_add(self.show_initializing_step, step_text)
             step_func()
             GLib.idle_add(self.mark_step_as_done, step_text)
-            GLib.idle_add(lambda: self.progress_bar.set_fraction(index / self.total_steps))
+            GLib.idle_add(lambda i=index: self.progress_bar.set_fraction(i / self.total_steps) if hasattr(self, 'progress_bar') else None)
 
         GLib.idle_add(self.show_info_dialog, _("Success"),
                     _("Template '%s' imported successfully") % dst.name)
@@ -636,10 +636,9 @@ def on_backup_template_response(self, dialog, response_id, dropdown, templates):
                     save_file = dlg.save_finish(result)
                     if save_file:
                         dest_path = save_file.get_path()
-                        threading.Thread(
-                            target=self.create_template_backup,
-                            args=(template_path, dest_path)
-                        ).start()
+                        # create_template_backup touches widgets and starts
+                        # its own worker thread, so run it on the main loop
+                        GLib.idle_add(self.create_template_backup, template_path, dest_path)
                 except GLib.Error as e:
                     if e.domain == 'gtk-dialog-error-quark' and e.code == 2:
                         print("Backup Template Cancelled!")

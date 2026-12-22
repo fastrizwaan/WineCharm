@@ -7,6 +7,7 @@ import re
 import os
 import hashlib
 import shlex
+import tempfile
 import yaml
 from pathlib import Path
 from gettext import gettext as _
@@ -39,7 +40,15 @@ def determine_progname(self, productname, exe_no_space, exe_name):
         return productname if productname and not any(char.isdigit() for char in productname) and productname.isascii() else exe_no_space
 
 
-def create_yaml_file(self, exe_path, prefix_dir=None, use_exe_name=False, runner_override=None, force_copy=False):
+def create_yaml_file(self, exe_path, prefix_dir=None, use_exe_name=False, runner_override=None, force_copy=False, replace_keys=None):
+    """
+    Create a .charm shortcut for exe_path.
+
+    force_copy:   always create an additional "<name>_copyN" shortcut, replacing nothing.
+    replace_keys: explicit script_keys this shortcut replaces ([] replaces nothing).
+                  When None, existing shortcuts of the same executable (same sha256)
+                  in the same prefix are replaced, except "_copyN" copies.
+    """
     self.print_method_name()
     # Determine runner_to_use
     if runner_override is not None:
@@ -130,76 +139,112 @@ def create_yaml_file(self, exe_path, prefix_dir=None, use_exe_name=False, runner
     else:
         progname = self.determine_progname(productname, exe_no_space, exe_name)
         
-    # Create YAML file with proper naming
-    base_name = exe_no_space if use_exe_name else progname.replace(' ', '_')
-    yaml_file_path = prefix_dir / f"{base_name}.charm"
-    
-    if force_copy or yaml_file_path.exists():
-        counter = 1
-        while yaml_file_path.exists():
-            yaml_file_path = prefix_dir / f"{base_name}_copy{counter}.charm"
-            counter += 1
-        
-        # Append copy suffix to the display name for the UI and Desktop shortcuts
-        progname = f"{progname} copy{counter - 1}"
+    full_sha256 = sha256_hash.hexdigest()
 
-    # Now calculate the new unique script_key
-    script_path_str = self.replace_home_with_tilde_in_path(str(yaml_file_path))
-    path_hash = hashlib.md5(script_path_str.encode('utf-8')).hexdigest()[:8]
-    script_key = f"{sha256_hash.hexdigest()}_{path_hash}"
-
-    # Check if a script with the same sha256sum and wineprefix already exists
+    # Work out which existing shortcuts this one replaces
     keys_to_remove = []
+    replaced = {}  # resolved script path -> progname
     if not force_copy:
-        for k, v in self.script_list.items():
-            if v.get('sha256sum') == sha256_hash.hexdigest():
-                existing_script_path = Path(v.get('script_path', '')).expanduser().resolve()
-                if existing_script_path.parent == prefix_dir:
-                    keys_to_remove.append(k)
-                    if existing_script_path.exists() and existing_script_path != yaml_file_path:
-                        try:
-                            existing_script_path.unlink()
-                            print(f"Removed existing charm file: {existing_script_path}")
-                        except Exception as e:
-                            print(f"Error removing existing charm file: {e}")
+        with self.file_lock:
+            script_items = list(self.script_list.items())
+        for k, v in script_items:
+            existing_script_path = Path(str(v.get('script_path', ''))).expanduser().resolve()
+            if replace_keys is not None:
+                if k not in replace_keys:
+                    continue
+            elif (v.get('sha256sum') != full_sha256
+                  or existing_script_path.parent != prefix_dir
+                  or re.search(r'_copy\d+$', existing_script_path.stem)):
+                continue
+            keys_to_remove.append(k)
+            replaced[existing_script_path] = v.get('progname', progname)
+    replaced_paths = set(replaced)
 
-    with self.file_lock:
-        for k in keys_to_remove:
-            if k in self.script_list:
-                del self.script_list[k]
-                print(f"Removed old script_key {k} from script_list")
+    # Create YAML file with proper naming (no path separators in file names)
+    base_name = exe_no_space if use_exe_name else progname.replace(' ', '_')
+    base_name = base_name.replace('/', '_').replace('\\', '_') or "program"
+    yaml_file_path = prefix_dir / f"{base_name}.charm"
 
-    # Prepare YAML data with runner_to_use
+    if (not force_copy and len(replaced) == 1 and yaml_file_path.exists()
+            and yaml_file_path.resolve() not in replaced_paths):
+        # The default name belongs to another shortcut: overwrite the replaced
+        # shortcut in place (keeping its name) rather than adding a new copy.
+        yaml_file_path, progname = next(iter(replaced.items()))
+
+    # Prepare YAML data with runner_to_use (paths filled in once the file name is final)
     yaml_data = {
         'exe_file': self.replace_home_with_tilde_in_path(str(exe_file)),
-        'script_path': self.replace_home_with_tilde_in_path(str(yaml_file_path)),
+        'script_path': None,
         'wineprefix': self.replace_home_with_tilde_in_path(str(prefix_dir)),
         'progname': progname,
         'args': "",
-        'sha256sum': sha256_hash.hexdigest(),
+        'sha256sum': full_sha256,
         'runner': runner_to_use,  # Use the determined runner
         'wine_debug': "WINEDEBUG=-fixme-all DXVK_LOG_LEVEL=none",
         'env_vars': ""
     }
 
-    # Write the new YAML file
-    with open(yaml_file_path, 'w') as yaml_file:
-        yaml.dump(yaml_data, open(yaml_file_path, 'w'), default_style="'", default_flow_style=False, width=10000)
+    def dump_yaml(path, mode):
+        yaml_data['script_path'] = self.replace_home_with_tilde_in_path(str(path))
+        with open(path, mode) as yaml_file:
+            yaml.dump(yaml_data, yaml_file, default_style="'", default_flow_style=False, width=10000)
+
+    if force_copy or (yaml_file_path.exists() and yaml_file_path.resolve() not in replaced_paths):
+        # Pick the first free "<name>_copyN.charm". Exclusive creation ('x')
+        # makes the choice atomic if several shortcuts are created concurrently.
+        counter = 1
+        while True:
+            candidate = prefix_dir / f"{base_name}_copy{counter}.charm"
+            yaml_data['progname'] = f"{progname} copy{counter}"
+            try:
+                dump_yaml(candidate, 'x')
+                break
+            except FileExistsError:
+                counter += 1
+        yaml_file_path = candidate
+        # Append copy suffix to the display name for the UI and Desktop shortcuts
+        progname = yaml_data['progname']
+    else:
+        dump_yaml(yaml_file_path, 'w')
+
+    # Now calculate the new unique script_key
+    script_path_str = self.replace_home_with_tilde_in_path(str(yaml_file_path))
+    path_hash = hashlib.md5(script_path_str.encode('utf-8')).hexdigest()[:8]
+    script_key = f"{full_sha256}_{path_hash}"
+
+    # Only remove the old charm files once the new one has been written successfully
+    for existing_script_path in replaced_paths:
+        if existing_script_path != yaml_file_path.resolve() and existing_script_path.exists():
+            try:
+                existing_script_path.unlink()
+                print(f"Removed existing charm file: {existing_script_path}")
+                old_icon = existing_script_path.with_suffix(".png")
+                if old_icon != yaml_file_path.with_suffix(".png") and old_icon.exists():
+                    old_icon.unlink()
+            except Exception as e:
+                print(f"Error removing existing charm file: {e}")
 
     # Update yaml_data with resolved paths
     yaml_data['exe_file'] = str(exe_file.expanduser().resolve())
     yaml_data['script_path'] = str(yaml_file_path.expanduser().resolve())
     yaml_data['wineprefix'] = str(prefix_dir.expanduser().resolve())
     # Extract icon and create desktop entry
-    icon_path = self.extract_icon(exe_file, prefix_dir, exe_no_space, progname)
+    # The UI looks the icon up as <script>.png, so name it after the charm file
+    icon_path = self.extract_icon(exe_file, prefix_dir, exe_no_space, yaml_file_path.stem)
     #self.create_desktop_entry(progname, yaml_file_path, icon_path, prefix_dir)
 
     # Add the new script data directly to self.script_list
     self.new_scripts.add(yaml_file_path.stem)
 
-    # Update in-memory list and refresh UI on the main loop.
+    # Update in-memory list (drop replaced entries) and refresh UI on the main loop.
+    # Build a new dict instead of mutating in place: other code may be
+    # iterating over the current one.
+    drop = set(keys_to_remove) | {script_key}
     with self.file_lock:
-        self.script_list = {script_key: yaml_data, **self.script_list}
+        remaining = {k: v for k, v in self.script_list.items() if k not in drop}
+        self.script_list = {script_key: yaml_data, **remaining}
+    if keys_to_remove:
+        print(f"Removed old script_keys {keys_to_remove} from script_list")
     
     print(f"Created new charm file: {yaml_file_path} with script_key {script_key}")
     
@@ -211,40 +256,35 @@ def extract_icon(self, exe_file, wineprefix, exe_no_space, progname):
     self.print_method_name()
     self.create_required_directories()
     icon_path = wineprefix / f"{progname.replace(' ', '_')}.png"
-    #print(f"------ {wineprefix}")
-    ico_path = self.tempdir / f"{exe_no_space}.ico"
-   # print(f"-----{ico_path}")
+    # Use a private scratch directory per extraction so that concurrent
+    # extractions (or executables sharing a name prefix) never clobber or
+    # delete each other's temporary files.
+    work_dir = Path(tempfile.mkdtemp(prefix="icon-", dir=str(self.tempdir)))
+    ico_path = work_dir / f"{exe_no_space}.ico"
     try:
         is_ico = str(exe_file).lower().endswith('.ico')
         if is_ico:
             bash_cmd = f"""
             cp {shlex.quote(str(exe_file))} {shlex.quote(str(ico_path))} 2>/dev/null
-            icotool -x {shlex.quote(str(ico_path))} -o {shlex.quote(str(self.tempdir))} 2>/dev/null
+            icotool -x {shlex.quote(str(ico_path))} -o {shlex.quote(str(work_dir))} 2>/dev/null
             """
         else:
             bash_cmd = f"""
             wrestool -x -t 14 {shlex.quote(str(exe_file))} > {shlex.quote(str(ico_path))} 2>/dev/null
-            icotool -x {shlex.quote(str(ico_path))} -o {shlex.quote(str(self.tempdir))} 2>/dev/null
+            icotool -x {shlex.quote(str(ico_path))} -o {shlex.quote(str(work_dir))} 2>/dev/null
             """
         try:
             subprocess.run(bash_cmd, shell=True, executable='/bin/bash', check=True)
         except subprocess.CalledProcessError as e:
             print(f"Warning: Command failed with error {e.returncode}, but continuing.")
 
-        png_files = sorted(self.tempdir.glob(f"{exe_no_space}*.png"), key=lambda x: x.stat().st_size, reverse=True)
+        png_files = sorted(work_dir.glob("*.png"), key=lambda x: x.stat().st_size, reverse=True)
         if png_files:
             best_png = png_files[0]
-            shutil.move(best_png, icon_path)
+            shutil.move(str(best_png), str(icon_path))
 
     finally:
-        # Clean up only the temporary files created, not the directory itself
-        for file in self.tempdir.glob(f"{exe_no_space}*"):
-            try:
-                file.unlink()
-            except FileNotFoundError:
-                print(f"File {file} not found for removal.")
-        # Optionally remove the directory only if needed
-        # self.tempdir.rmdir()
+        shutil.rmtree(work_dir, ignore_errors=True)
 
     return icon_path if icon_path.exists() else None
 

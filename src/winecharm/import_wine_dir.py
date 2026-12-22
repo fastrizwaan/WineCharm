@@ -127,7 +127,8 @@ def on_import_directory_response(self, dialog, result):
                     GLib.idle_add(self.show_import_wine_directory_overwrite_confirmation_dialog, directory, dest_dir)
                 else:
                     # Proceed with copying if the directory doesn't exist
-                    threading.Thread(target=self.import_wine_directory, args=(directory, dest_dir)).start()
+                    # import_wine_directory touches widgets and starts its own worker thread
+                    GLib.idle_add(self.import_wine_directory, directory, dest_dir)
             else:
                 print(f"Invalid directory selected: {directory}")
                 GLib.timeout_add_seconds(0.5, self.show_info_dialog, _("Invalid Directory"), _("The selected directory does not appear to be a valid Wine directory."))
@@ -177,7 +178,7 @@ def import_wine_directory(self, src, dst):
                 try:
                     step_func()
                     GLib.idle_add(self.mark_step_as_done, step_text)
-                    GLib.idle_add(lambda: self.progress_bar.set_fraction(index / self.total_steps))
+                    GLib.idle_add(lambda i=index: self.progress_bar.set_fraction(i / self.total_steps) if hasattr(self, 'progress_bar') else None)
                 except Exception as step_error:
                     if "Operation cancelled by user" in str(step_error):
                         GLib.idle_add(lambda: self.handle_import_cancellation(dst, backup_dir))
@@ -298,7 +299,7 @@ def on_import_wine_directory_overwrite_response(self, dialog, response_id, src, 
             #shutil.rmtree(dest_dir)  # Remove the directory
             #print(f"Deleted existing directory: {dest_dir}")
             # Start the import process after deletion
-            threading.Thread(target=self.import_wine_directory, args=(src, dest_dir)).start()
+            GLib.idle_add(self.import_wine_directory, src, dest_dir)
         except Exception as e:
             print(f"Error deleting directory: {e}")
             GLib.timeout_add_seconds(1, self.show_info_dialog, _("Error"), _("Could not delete directory: %s") % e)

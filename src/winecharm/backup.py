@@ -64,7 +64,9 @@ def on_backup_prefix_dialog_response(self, dialog, result, script, script_key):
             print(f"Backup will be saved to: {backup_path}")
             
             # Start the backup process in a separate thread
-            threading.Thread(target=self.backup_prefix, args=(script, script_key,  backup_path)).start()
+            # backup_prefix touches widgets and starts its own worker thread,
+            # so it must run on the main loop
+            GLib.idle_add(self.backup_prefix, script, script_key, backup_path)
 
     except GLib.Error as e:
         if e.domain != 'gtk-dialog-error-quark' or e.code != 2:
@@ -659,7 +661,9 @@ def on_create_bottle_dialog_response(self, dialog, result, script, script_key):
             print(f"Backup will be saved to: {backup_path}")
 
             # Start the backup process in a separate thread
-            threading.Thread(target=self.create_bottle, args=(script, script_key, backup_path)).start()
+            # create_bottle touches widgets and starts its own worker thread,
+            # so it must run on the main loop
+            GLib.idle_add(self.create_bottle, script, script_key, backup_path)
 
     except GLib.Error as e:
         if e.domain != 'gtk-dialog-error-quark' or e.code != 2:

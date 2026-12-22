@@ -703,9 +703,9 @@ def add_charm_files_to_script_list(self, extracted_prefix_dir):
                 self.new_scripts.add(charm_file.stem)
                 # Set 'script_path' to the charm file itself if not already set
                 script_data['script_path'] = str(charm_file.expanduser().resolve())
-                self.script_list = {script_key: script_data, **self.script_list}
-                # Add to self.script_list using the script_key
-                self.script_list[script_key] = script_data
+                with self.file_lock:
+                    self.script_list = {script_key: script_data,
+                                        **{k: v for k, v in self.script_list.items() if k != script_key}}
                 print(f"Added {charm_file} to script_list with key {script_key}")
 
                 # Update the timestamp of the .charm file

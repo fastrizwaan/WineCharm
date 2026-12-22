@@ -282,142 +282,205 @@ def create_shortcut(self, script, script_key, *args):
     if not script_data:
         return
     wineprefix = Path(str(script_data.get('script_path', ''))).parent.expanduser().resolve()
-    
+    # Keep the parent's runner exactly as stored (e.g. "~/..." or "" for the default runner)
+    runner = str(script_data.get('runner', '') or '')
+
     file_dialog = Gtk.FileDialog.new()
-    file_filter = self.create_file_filter()  # Assuming this filters for .exe and .msi
+    file_filter = self.create_file_filter()  # Filters for .exe and .msi
     filter_model = Gio.ListStore.new(Gtk.FileFilter)
     filter_model.append(file_filter)
     file_dialog.set_filters(filter_model)
-    
+
     # Set the initial folder to the wine prefix
     initial_folder = Gio.File.new_for_path(str(wineprefix))
     file_dialog.set_initial_folder(initial_folder)
-    
-    file_dialog.open(self.window, None, lambda dlg, res: self.on_create_shortcut_response(dlg, res, script, script_key, wineprefix))
 
-def on_create_shortcut_response(self, dialog, result, script, script_key, wineprefix):
+    file_dialog.open(self.window, None, lambda dlg, res: self.on_create_shortcut_response(dlg, res, script, script_key, wineprefix, runner))
+
+def _sha256_of_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for byte_block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(byte_block)
+    return digest.hexdigest()
+
+def _resolve_portal_path(exe_path, wineprefix):
+    """
+    Map a Flatpak document-portal path (/run/.../doc/<id>/name.exe) back to the
+    real file inside the wineprefix by matching name, size and sha256.
+    Returns the matching path, or the original path if none is found.
+    Runs in a worker thread: may hash large files.
+    """
+    try:
+        target_size = exe_path.stat().st_size
+    except OSError:
+        return exe_path
+    target_name = exe_path.name
+    target_hash = None
+    for root, dirs, files in os.walk(wineprefix):
+        if target_name not in files:
+            continue
+        candidate = Path(root) / target_name
+        try:
+            if candidate.stat().st_size != target_size:
+                continue
+            if target_hash is None:
+                target_hash = _sha256_of_file(exe_path)
+            if _sha256_of_file(candidate) == target_hash:
+                return candidate.resolve()
+        except OSError:
+            continue
+    return exe_path
+
+def on_create_shortcut_response(self, dialog, result, script, script_key, wineprefix, runner):
     self.print_method_name()
     try:
         file = dialog.open_finish(result)
-        if file:
-            exe_path = Path(file.get_path()).expanduser().resolve()
-            
-            # Verify the selected file is inside the wineprefix
-            # Resolve Flatpak document portal paths by searching the prefix
-            if "flatpak" in exe_path.parts and "doc" in exe_path.parts:
-                matched_paths = []
-                try:
-                    target_size = exe_path.stat().st_size
-                    target_name = exe_path.name
-                    
-                    # Compute sha256 hash of the portal file
-                    target_hash = hashlib.sha256()
-                    with open(exe_path, "rb") as f:
-                        for byte_block in iter(lambda: f.read(4096), b""):
-                            target_hash.update(byte_block)
-                    target_hash_hex = target_hash.hexdigest()
-
-                    for root, dirs, files in os.walk(wineprefix):
-                        if target_name in files:
-                            candidate = Path(root) / target_name
-                            try:
-                                if candidate.stat().st_size == target_size:
-                                    # Compute sha256 hash of the candidate file
-                                    candidate_hash = hashlib.sha256()
-                                    with open(candidate, "rb") as f:
-                                        for byte_block in iter(lambda: f.read(4096), b""):
-                                            candidate_hash.update(byte_block)
-                                            
-                                    if candidate_hash.hexdigest() == target_hash_hex:
-                                        matched_paths.append(candidate)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
-
-                if matched_paths:
-                    exe_path = matched_paths[0]
-            
-            # Flatpak sandbox paths can differ from resolved paths, so we use a robust check
-            is_valid = False
-            if str(exe_path).startswith(str(wineprefix)):
-                is_valid = True
-            elif wineprefix.name in exe_path.parts and "drive_c" in exe_path.parts:
-                is_valid = True
-                
-            if not is_valid:
-                self.show_info_dialog(_("Invalid Selection"), _("You must select an executable inside the prefix directory."))
-                return
-
-            script_data = self.script_list.get(script_key)
-            if not script_data:
-                return
-            runner_path = self.get_runner(script_data)
-            
-            # Check if a shortcut for this executable already exists in this prefix
-            existing_script_key = None
-            for k, v in self.script_list.items():
-                if Path(v.get('exe_file', '')).expanduser().resolve() == exe_path and \
-                   Path(v.get('wineprefix', '')).expanduser().resolve() == wineprefix:
-                    existing_script_key = k
-                    break
-
-            if existing_script_key:
-                dialog_conflict = Adw.AlertDialog(
-                    heading=_("Shortcut Exists"),
-                    body=_("A shortcut for this executable already exists in this prefix. What would you like to do?")
-                )
-                dialog_conflict.add_response("cancel", _("Cancel"))
-                dialog_conflict.add_response("copy", _("Create Copy"))
-                dialog_conflict.add_response("overwrite", _("Overwrite"))
-                dialog_conflict.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
-                dialog_conflict.props.default_response = "copy"
-                dialog_conflict.props.close_response = "cancel"
-
-                def on_conflict_response(d, response):
-                    if response == "cancel":
-                        return
-                    elif response == "overwrite":
-                        old_v = self.script_list.get(existing_script_key)
-                        if old_v:
-                            old_path = Path(old_v.get('script_path', '')).expanduser().resolve()
-                            if old_path.exists():
-                                old_path.unlink()
-                            with self.file_lock:
-                                del self.script_list[existing_script_key]
-                        
-                        self.create_yaml_file(exe_path, prefix_dir=wineprefix, use_exe_name=False, runner_override=str(runner_path))
-                        self.show_info_dialog(
-                            _("Success"), 
-                            _("Shortcut overwritten successfully for ") + exe_path.name + ".", 
-                            callback=lambda: self.on_back_button_clicked(None)
-                        )
-                    elif response == "copy":
-                        self.create_yaml_file(exe_path, prefix_dir=wineprefix, use_exe_name=False, runner_override=str(runner_path), force_copy=True)
-                        self.show_info_dialog(
-                            _("Success"), 
-                            _("Shortcut copy created successfully for ") + exe_path.name + ".", 
-                            callback=lambda: self.on_back_button_clicked(None)
-                        )
-
-                dialog_conflict.connect("response", on_conflict_response)
-                dialog_conflict.present(self.window)
-                return
-            
-            # Call create_yaml_file which will create the .charm file
-            self.create_yaml_file(exe_path, prefix_dir=wineprefix, use_exe_name=False, runner_override=str(runner_path))
-            
-            # Show success dialog and return to main window
-            self.show_info_dialog(
-                _("Success"), 
-                _("Shortcut created successfully for ") + exe_path.name + ".", 
-                callback=lambda: self.on_back_button_clicked(None)
-            )
-    except Exception as e:
-        if getattr(e, 'domain', None) != 'gtk-dialog-error-quark' or getattr(e, 'code', None) != 2:
-            import traceback
+    except GLib.Error as e:
+        # Dismissed by the user
+        if e.domain != 'gtk-dialog-error-quark' or e.code != 2:
             print(f"An error occurred: {e}")
+        return
+    if not file or not file.get_path():
+        return
+
+    if getattr(self, '_create_shortcut_busy', False):
+        print("A shortcut is already being created, ignoring request")
+        return
+    self._create_shortcut_busy = True
+
+    selected_path = Path(file.get_path()).expanduser().resolve()
+
+    def finish_busy():
+        self._create_shortcut_busy = False
+        return False
+
+    def validate_worker():
+        try:
+            exe_path = selected_path
+            # Resolve Flatpak document portal paths by searching the prefix
+            if "doc" in exe_path.parts and not exe_path.is_relative_to(wineprefix):
+                exe_path = _resolve_portal_path(exe_path, wineprefix)
+            GLib.idle_add(on_validated, exe_path)
+        except Exception as e:
+            import traceback
             traceback.print_exc()
+            GLib.idle_add(on_failed, str(e))
+
+    def on_validated(exe_path):
+        # Main thread
+        try:
+            show_conflict_or_create(exe_path)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            on_failed(str(e))
+        return False
+
+    def show_conflict_or_create(exe_path):
+        # Flatpak sandbox paths can differ from resolved host paths, so also
+        # accept ".../<prefix name>/drive_c/..." as being inside the prefix.
+        parts = exe_path.parts
+        in_prefix = exe_path.is_relative_to(wineprefix) or any(
+            parts[i] == wineprefix.name and parts[i + 1] == "drive_c"
+            for i in range(len(parts) - 1)
+        )
+        if not in_prefix:
+            finish_busy()
+            self.show_info_dialog(_("Invalid Selection"), _("You must select an executable inside the prefix directory."))
+            return False
+
+        if script_key not in self.script_list:
+            finish_busy()
+            return False
+
+        # Check if a shortcut for this executable already exists in this prefix
+        with self.file_lock:
+            script_items = list(self.script_list.items())
+        existing_key = None
+        for k, v in script_items:
+            exe_file = v.get('exe_file')
+            if not exe_file:
+                continue
+            v_prefix = v.get('wineprefix') or Path(str(v.get('script_path', ''))).parent
+            if Path(str(exe_file)).expanduser().resolve() == exe_path and \
+               Path(str(v_prefix)).expanduser().resolve() == wineprefix:
+                existing_key = k
+                break
+
+        if existing_key is None:
+            # replace_keys=[]: never touch other shortcuts (e.g. ones for a
+            # byte-identical executable at a different path)
+            start_creation(exe_path, force_copy=False, replace_keys=[],
+                           message=_("Shortcut created successfully for "))
+            return
+
+        dialog_conflict = Adw.AlertDialog(
+            heading=_("Shortcut Exists"),
+            body=_("A shortcut for this executable already exists in this prefix. What would you like to do?")
+        )
+        dialog_conflict.add_response("cancel", _("Cancel"))
+        dialog_conflict.add_response("copy", _("Create Copy"))
+        dialog_conflict.add_response("overwrite", _("Overwrite"))
+        dialog_conflict.set_response_appearance("overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog_conflict.props.default_response = "copy"
+        dialog_conflict.props.close_response = "cancel"
+
+        def on_conflict_response(d, response):
+            try:
+                if response == "overwrite":
+                    # Replace exactly the matched shortcut; other copies survive.
+                    start_creation(exe_path, force_copy=False, replace_keys=[existing_key],
+                                   message=_("Shortcut overwritten successfully for "))
+                elif response == "copy":
+                    start_creation(exe_path, force_copy=True, replace_keys=[],
+                                   message=_("Shortcut copy created successfully for "))
+                else:
+                    finish_busy()
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                on_failed(str(e))
+
+        dialog_conflict.connect("response", on_conflict_response)
+        dialog_conflict.present(self.window)
+
+    def start_creation(exe_path, force_copy, replace_keys, message):
+        # Main thread: show progress, then do the heavy lifting in a worker
+        self.show_processing_spinner(_("Processing"))
+
+        def create_worker():
+            try:
+                self.create_yaml_file(exe_path, prefix_dir=wineprefix, use_exe_name=False,
+                                      runner_override=runner, force_copy=force_copy,
+                                      replace_keys=replace_keys)
+                GLib.idle_add(on_created, message + exe_path.name + ".")
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                GLib.idle_add(on_failed, str(e))
+
+        threading.Thread(target=create_worker, daemon=True).start()
+
+    def on_created(message):
+        finish_busy()
+        self.hide_processing_spinner()
+        self.show_info_dialog(_("Success"), message,
+                              callback=lambda: self.on_back_button_clicked(None))
+        return False
+
+    def on_failed(error):
+        finish_busy()
+        if hasattr(self, 'progress_bar'):
+            # The spinner replaced the options view: go back to the main list
+            self.hide_processing_spinner()
+            self.show_info_dialog(_("Error"), error,
+                                  callback=lambda: self.on_back_button_clicked(None))
+        else:
+            self.show_info_dialog(_("Error"), error)
+        return False
+
+    threading.Thread(target=validate_worker, daemon=True).start()
 
 def set_environment_variables(self, script, script_key, *args):
     self.print_method_name()
@@ -1232,8 +1295,9 @@ def on_delete_wineprefix_confirmation_response(self, dialog, response_id, winepr
                 print(f"Deleted Wine prefix: {wineprefix}")
                 # Remove all script_keys associated with this Wine prefix from script_list
                 for script_key in script_keys:
-                    if script_key in self.script_list:
-                        del self.script_list[script_key]
+                    with self.file_lock:
+                        removed = self.script_list.pop(script_key, None) is not None
+                    if removed:
                         print(f"Removed script {script_key} from script_list")
                     else:
                         print(f"Script {script_key} not found in script_list for Wine prefix: {wineprefix}")
@@ -1327,8 +1391,9 @@ def on_delete_shortcuts_response(self, dialog, response_id, checkbox_dict):
                         print(f"Deleted shortcut: {charm_file}")
                         # Remove the script_key from self.script_list
                         script_key = self.get_script_key_from_shortcut(charm_file)
-                        if script_key in self.script_list:
-                            del self.script_list[script_key]
+                        with self.file_lock:
+                            removed = self.script_list.pop(script_key, None) is not None
+                        if removed:
                             print(f"Removed script {script_key} from script_list")
                         # Optionally, remove from ui_data if applicable
                         if hasattr(self, 'ui_data') and script_key in self.ui_data:
@@ -1676,8 +1741,12 @@ def extract_and_change_icon(self, script_path, exe_path):
         shutil.move(icon_path, backup_icon_path)
     extracted_icon_path = self.extract_icon(exe_path, script_path.parent, script_path.stem, script_path.stem)
     if extracted_icon_path:
-        shutil.move(extracted_icon_path, icon_path)
+        if Path(extracted_icon_path) != icon_path:
+            shutil.move(extracted_icon_path, icon_path)
         self.clear_icon_cache_for_script(script_path)
+    elif backup_icon_path.exists() and not icon_path.exists():
+        # Extraction failed: put the previous icon back
+        shutil.move(backup_icon_path, icon_path)
 
 def reset_shortcut_confirmation(self, script, script_key, button=None):
     self.print_method_name()
@@ -1743,22 +1812,30 @@ def reset_shortcut(self, script, script_key, *args):
     if not wineprefix.exists():
         print(f"Error: Wineprefix directory {wineprefix} not found.")
         return
+    backup_path = script_path.with_suffix('.bak')
+    renamed = False
     try:
-        backup_path = script_path.with_suffix('.bak')
         script_path.rename(backup_path)
+        renamed = True
         print(f"Renamed existing script to: {backup_path}")
-        # Call the method to recreate the YAML file
-        self.create_yaml_file(exe_file, wineprefix)
+        # Recreate the YAML file, replacing only this shortcut (copies survive)
+        self.create_yaml_file(exe_file, wineprefix, replace_keys=[script_key])
         print(f"Successfully reset the shortcut for script: {exe_file}")
     except Exception as e:
         print(f"Error resetting shortcut: {e}")
+        # Restore the original shortcut so a failure does not lose it
+        if renamed and backup_path.exists() and not script_path.exists():
+            try:
+                backup_path.rename(script_path)
+            except OSError as restore_error:
+                print(f"Error restoring {script_path}: {restore_error}")
     finally:
         script_data = self.script_list.get(script_key)
         if not script_data:
             print(f"Error: Script key {script_key} not found in script_list.")
-            return
-        script_path = Path(str(script_data.get('script_path'))).expanduser().resolve()
-        self.headerbar.set_title_widget(self.create_icon_title_widget(script_path))
+        else:
+            script_path = Path(str(script_data.get('script_path'))).expanduser().resolve()
+            self.headerbar.set_title_widget(self.create_icon_title_widget(script_path))
 
 def callback_wrapper(self, callback, script, script_key, button=None, *args):
     self.print_method_name()

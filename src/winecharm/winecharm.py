@@ -1050,8 +1050,11 @@ class WineCharmApp(Adw.Application):
                 val = value.get(key, '')
                 return val.lower() if isinstance(val, str) else str(val)
 
-        sorted_scripts = sorted(self.script_list.items(), key=sort_key, reverse=reverse)
-        self.script_list = {key: value for key, value in sorted_scripts}
+        # Hold the lock so an entry added by a worker thread between the read
+        # and the reassignment is not lost
+        with self.file_lock:
+            sorted_scripts = sorted(self.script_list.items(), key=sort_key, reverse=reverse)
+            self.script_list = {key: value for key, value in sorted_scripts}
         GLib.idle_add(self.create_script_list)
 
     def create_open_actions(self):
@@ -2612,10 +2615,11 @@ class WineCharmApp(Adw.Application):
     def update_script_list(self, temp_script_list, clear_existing=True):
         """Update self.script_list and refresh UI in the main thread."""
         self.print_method_name()
-        if clear_existing:
-            self.script_list = temp_script_list  # Replace the existing list
-        else:
-            self.script_list = {**temp_script_list, **self.script_list}  # Merge with existing list
+        with self.file_lock:
+            if clear_existing:
+                self.script_list = temp_script_list  # Replace the existing list
+            else:
+                self.script_list = {**temp_script_list, **self.script_list}  # Merge with existing list
         print(f"Loaded {len(self.script_list)} scripts.")
         self.create_script_list()  # Refresh UI after loading
 
