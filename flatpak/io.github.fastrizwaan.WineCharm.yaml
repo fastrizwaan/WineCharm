@@ -2,8 +2,12 @@ id: io.github.fastrizwaan.WineCharm
 sdk: org.gnome.Sdk
 runtime: org.gnome.Platform
 base: org.winehq.Wine
-base-version: stable-25.08
-runtime-version: &runtime-version '50'
+base-version: stable-26.08
+runtime-version: '51'
+x-compat-version: &compat-version '26.08'
+x-gl-version: &gl-version '1.4'
+x-gl-versions: &gl-versions 26.08;26.08-extra;1.4
+x-gl-merge-dirs: &gl-merge-dirs vulkan/icd.d;glvnd/egl_vendor.d;egl/egl_external_platform.d;OpenCL/vendors;lib/dri;lib/d3d;lib/gbm;vulkan/explicit_layer.d;vulkan/implicit_layer.d;vdpau
 command: winecharm
 
 finish-args:
@@ -15,8 +19,7 @@ finish-args:
   - --allow=devel # For Wine crash handling
   - --allow=multiarch
   - --device=all
-  - --env=GST_PLUGIN_SYSTEM_PATH=/app/lib32/gstreamer-1.0:/app/lib/gstreamer-1.0:/usr/lib/i386-linux-gnu/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0
-  - --env=WINEDLLPATH=/app/dlls/lib32:/app/dlls/lib:/app/lib32/wine/wined3d:/app/lib/wine/wined3d
+  - --env=GST_PLUGIN_SYSTEM_PATH=/app/lib/gstreamer-1.0:/app/lib32/gstreamer-1.0:/app/lib/i386-linux-gnu/codecs-extra/lib/gstreamer-1.0:/usr/lib/extensions/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/codecs-extra/lib/gstreamer-1.0:/usr/lib/i386-linux-gnu/codecs-extra/lib/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0:/usr/lib/i386-linux-gnu/gstreamer-1.0
   - --env=LD_LIBRARY_PATH=/app/lib:/app/lib32
 
   # Access dirs, same as org.winehq.Wine
@@ -52,14 +55,70 @@ cleanup:
   - /share/bash-completion
 
 inherit-extensions:
-  - org.freedesktop.Platform.GL32
-  - org.freedesktop.Platform.Compat.i386
-  - org.freedesktop.Platform.GL32
-  - org.freedesktop.Platform.VAAPI.Intel.i386
   - org.winehq.Wine.gecko
   - org.winehq.Wine.mono
 
 add-extensions:
+  # The 26.08 Wine base is wow64-only and has no 32-bit extensions to inherit;
+  # downloaded (non-wow64) runners still need the native 32-bit libraries.
+  org.freedesktop.Platform.Compat.i386:
+    directory: lib/i386-linux-gnu
+    version: *compat-version
+
+  org.freedesktop.Platform.Compat.i386.Debug:
+    directory: lib/debug/lib/i386-linux-gnu
+    version: *compat-version
+    no-autodownload: true
+
+  org.freedesktop.Platform.GL32:
+    directory: lib/i386-linux-gnu/GL
+    version: *gl-version
+    versions: *gl-versions
+    subdirectories: true
+    no-autodownload: true
+    autodelete: false
+    add-ld-path: lib
+    merge-dirs: *gl-merge-dirs
+    download-if: active-gl-driver
+    enable-if: active-gl-driver
+    autoprune-unless: active-gl-driver
+
+  org.freedesktop.Platform.GL32.Debug:
+    directory: lib/debug/lib/i386-linux-gnu/GL
+    version: *gl-version
+    versions: *gl-versions
+    subdirectories: true
+    no-autodownload: true
+    merge-dirs: *gl-merge-dirs
+    enable-if: active-gl-driver
+    autoprune-unless: active-gl-driver
+
+  org.freedesktop.Platform.VAAPI.Intel.i386:
+    directory: lib/i386-linux-gnu/dri/intel-vaapi-driver
+    version: *compat-version
+    versions: *compat-version
+    autodelete: false
+    no-autodownload: true
+    add-ld-path: lib
+    download-if: have-intel-gpu
+    autoprune-unless: have-intel-gpu
+
+  org.freedesktop.Platform.VAAPI.nvidia.i386:
+    directory: i386/nvidia-vaapi-driver
+    version: *compat-version
+    versions: *compat-version
+    autodelete: false
+    no-autodownload: true
+    add-ld-path: lib
+    download-if: have-kernel-module-nvidia
+    autoprune-unless: have-kernel-module-nvidia
+
+  org.freedesktop.Platform.codecs_extra.i386:
+    directory: lib/i386-linux-gnu/codecs-extra
+    version: 26.08-extra
+    autodelete: false
+    add-ld-path: lib
+
   com.valvesoftware.Steam.Utility:
     subdirectories: true
     directory: utils
@@ -70,13 +129,19 @@ add-extensions:
     autodelete: false
 
 modules:
-  # Create 32-bit directories
+  # Create 32-bit directories and the loader config for them
   - name: compat
     buildsystem: simple
+    sources:
+      - type: file
+        path: ld.so.conf
     build-commands:
+      - install -Dm644 ld.so.conf -t /app/etc
       - mkdir -p /app/lib/i386-linux-gnu
       - mkdir -p /app/lib/i386-linux-gnu/GL
-      - mkdir -p /app/lib/debug/lib/i386-linux-gnu
+      - mkdir -p /app/lib/i386-linux-gnu/codecs-extra
+      - mkdir -p /app/lib/debug/lib/i386-linux-gnu/GL
+      - mkdir -p /app/i386/nvidia-vaapi-driver
       - mkdir -p /app/lib/dri/intel-vaapi-driver
       - mkdir -p /app/lib/i386-linux-gnu/dri/intel-vaapi-driver
       - mkdir -p /app/lib/udev/rules.d
@@ -104,25 +169,6 @@ modules:
         path: 0002-gcc15.patch
 
         
-  - name: perl
-    no-autogen: true
-    config-opts:
-    - "-des"
-    - "-Duseshrplib"
-    build-options:
-      cflags: "-fPIC"
-      ldflags: "-fpic"
-    sources:
-    - type: archive
-      url: https://www.cpan.org/src/5.0/perl-5.40.2.tar.xz
-      sha256: 0551c717458e703ef7972307ab19385edfa231198d88998df74e12226abf563b
-    - type: script
-      dest-filename: configure
-      commands:
-      - exec ./configure.gnu $@
-    post-install:
-      - find /app/lib/perl5 -type f -exec chmod u+w {} \;
-  
   - name: exiftool
     buildsystem: simple
     build-commands:
@@ -130,9 +176,11 @@ modules:
       - make
       - make install 
     sources:
-      - type: archive
-        url: https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.51.tar.gz
-        sha256: 73b7f1035b20b00bfb6b15aff32799ec88523e48d5ed46c8952b7c54a3aae70f
+      # SourceForge deletes old releases, so use the git tag
+      - type: git
+        url: https://github.com/exiftool/exiftool.git
+        tag: '13.51'
+        commit: ff3e94fc4a06b04705cb5f9ccc15c26a0bd7047e
         
 
   - name: psutil
@@ -156,8 +204,8 @@ modules:
       - pip3 install --prefix=/app pyyaml*.whl
     sources:
       - type: file
-        url: https://files.pythonhosted.org/packages/74/27/e5b8f34d02d9995b80abcef563ea1f8b56d20134d8f4e5e81733b1feceb2/pyyaml-6.0.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
-        sha256: 0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6
+        url: https://files.pythonhosted.org/packages/6c/03/9f47ac82e023f7ef6f9372acb80e7213f8b3493769530bd09ec0dba1b2ac/pyyaml-6.0.5-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+        sha256: 33a42822785818bfb7622680a044ac602ff6552c4fd42b126d6ffeee0829e041
         only-arches:
           - x86_64
         x-checker-data:
