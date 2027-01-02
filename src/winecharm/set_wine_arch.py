@@ -48,6 +48,10 @@ def set_wine_arch(self):
         if response == "ok":
             new_arch = 'win32' if win32_radio.get_active() else 'win64'
             if new_arch != current_arch:
+                if (new_arch == 'win32' and not self.default_template_win32.expanduser().exists()
+                        and self.find_win32_runner() is None):
+                    self.show_no_win32_runner_dialog()
+                    return
                 self.main_frame.set_child(None)
                 handle_architecture_change(new_arch)
 

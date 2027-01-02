@@ -4,6 +4,7 @@ import gi
 import threading
 import subprocess
 import os
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -14,12 +15,32 @@ gi.require_version('Adw', '1')
 
 from gi.repository import GLib, Gio, Gtk, Adw
 
+def get_template_env_command(self, arch):
+    """
+    Shell prefix selecting the Wine used to create a template. win64 uses System
+    Wine; win32 needs a runner with 32-bit support. Returns None if there is none.
+    """
+    if arch != 'win32':
+        return ""
+    runner = self.find_win32_runner()
+    if runner is None:
+        return None
+    print(f"Using runner for win32 template: {runner}")
+    wineserver = runner.parent / "wineserver"
+    return (f"export PATH={shlex.quote(str(runner.parent))}:\"$PATH\" "
+            f"WINE={shlex.quote(str(runner))} WINESERVER={shlex.quote(str(wineserver))}; ")
+
 def initialize_template(self, template_dir, callback, arch='win64', new=False):
     """
     Modified template initialization with architecture support
     """
     template_dir = Path(template_dir) if not isinstance(template_dir, Path) else template_dir
     
+    wine_env = self.get_template_env_command(arch)
+    if wine_env is None:
+        self.show_no_win32_runner_dialog()
+        return
+
     self.create_required_directories()
     self.initializing_template = True
     self.stop_processing = False
@@ -36,11 +57,11 @@ def initialize_template(self, template_dir, callback, arch='win64', new=False):
     # Architecture-specific steps
     steps = [
         (_("Initializing wineprefix"), 
-        f"WINEARCH={arch} WINEPREFIX='{template_dir}' WINEDEBUG=-all wineboot -i"),
+        f"{wine_env}WINEARCH={arch} WINEPREFIX='{template_dir}' WINEDEBUG=-all wineboot -i"),
         (_("Replace symbolic links with directories"), 
         lambda: self.remove_symlinks_and_create_directories(template_dir)),
         (_("Installing arial font"), 
-        f"WINEPREFIX='{template_dir}' winetricks -q arial"),
+        f"{wine_env}WINEPREFIX='{template_dir}' winetricks -q arial"),
         # ("Installing tahoma", 
         # f"WINEPREFIX='{template_dir}' winetricks -q tahoma"),
         # ("Installing times", 
@@ -50,7 +71,7 @@ def initialize_template(self, template_dir, callback, arch='win64', new=False):
         # ("Installing webdings", 
         # f"WINEPREFIX='{template_dir}' winetricks -q webdings"),
         (_("Installing openal"), 
-        f"WINEPREFIX='{template_dir}' winetricks -q openal"),
+        f"{wine_env}WINEPREFIX='{template_dir}' winetricks -q openal"),
         #("Installing vkd3d", 
         #f"WINEPREFIX='{template_dir}' winetricks -q vkd3d"),
         #("Installing dxvk", 
@@ -212,18 +233,25 @@ def cleanup_cancelled_template_init(self, template_dir):
     and update settings.yml
     """
     template_dir = Path(template_dir) if not isinstance(template_dir, Path) else template_dir
+    arch = self.current_arch
+    created = False
     
     try:
         if template_dir.exists():
             shutil.rmtree(template_dir)
             print(f"Removed incomplete template directory: {template_dir}")
         
+        # Keep the requested architecture, or a win32 template would silently become win64
+        wine_env = self.get_template_env_command(arch)
+        if wine_env is None:
+            raise RuntimeError("No runner supports win32 prefixes")
+
         # Create the directory
         template_dir.mkdir(parents=True, exist_ok=True)
             
         # Initialize basic wineprefix with minimal setup
         basic_steps = [
-            (_("Creating basic wineprefix"), f"WINEPREFIX='{template_dir}' WINEDEBUG=-all wineboot -i"),
+            (_("Creating basic wineprefix"), f"{wine_env}WINEARCH={arch} WINEPREFIX='{template_dir}' WINEDEBUG=-all wineboot -i"),
             (_("Setting up directories"), lambda: self.remove_symlinks_and_create_directories(template_dir))
         ]
         
@@ -245,6 +273,7 @@ def cleanup_cancelled_template_init(self, template_dir):
         self.template = template_dir
         self.save_settings()
         print(f"Updated settings with new template path: {template_dir}")
+        created = True
         
     except Exception as e:
         print(f"Error during template cleanup: {e}")
@@ -252,8 +281,14 @@ def cleanup_cancelled_template_init(self, template_dir):
         self.initializing_template = False
         self.stop_processing = False
         GLib.idle_add(self.reset_ui_after_template_init)
-        self.show_info_dialog(_("Basic Template Created"), 
-                    _("A basic template was created and settings were updated. Some features may be limited."))
+        if created:
+            self.show_info_dialog(_("Basic Template Created"),
+                        _("A basic template was created and settings were updated. Some features may be limited."))
+        else:
+            # Don't leave a broken prefix behind that looks like a usable template
+            shutil.rmtree(template_dir, ignore_errors=True)
+            self.show_info_dialog(_("Template Creation Failed"),
+                        _("The template could not be created. Check the selected runner and try again."))
 
 
 def reset_ui_after_template_init(self):
@@ -1232,6 +1267,9 @@ def create_template(self, action=None):
                 self.show_info_dialog(_("Invalid Name"), _("Please enter a valid name."))
             else:
                 arch = "win32" if win32_radio.get_active() else "win64"
+                if arch == "win32" and self.find_win32_runner() is None:
+                    self.show_no_win32_runner_dialog()
+                    return
                 prefix_dir = self.templates_dir / name
                 self.called_from_settings = True
                 self.initialize_template(prefix_dir, callback=None, arch=arch)

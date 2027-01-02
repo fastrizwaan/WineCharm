@@ -50,6 +50,11 @@ def single_prefix_mode(self):
 
 def handle_prefix_mode_change(self, new_state):
     self.print_method_name()
+    if (self.arch == 'win32' and not self.default_template_win32.exists()
+            and self.find_win32_runner() is None):
+        self.show_no_win32_runner_dialog()
+        return
+
     previous_state = self.single_prefix
     self.single_prefix = new_state
     

@@ -119,6 +119,54 @@ def get_runner(self, script_data=None):
 
     return runner_path
     
+def runner_supports_win32(self, runner_path):
+    self.print_method_name()
+    """
+    Check whether a runner can use 32-bit (WINEARCH=win32) prefixes.
+
+    Wine built in the new wow64 mode has no 32-bit Unix loader and refuses them.
+    An i386-unix directory is not enough: some wow64 builds ship one without the loader.
+    """
+    try:
+        wine_binary = Path(runner_path).expanduser().resolve()
+        candidates = [wine_binary]
+        for root in {wine_binary.parent.parent, Path(runner_path).expanduser().absolute().parent.parent}:
+            candidates += [root / lib / "wine/i386-unix/wine" for lib in ("lib", "lib32", "lib64")]
+        for candidate in candidates:
+            if candidate.is_file():
+                with open(candidate, "rb") as f:
+                    if f.read(5) == b"\x7fELF\x01":  # ELFCLASS32
+                        return True
+    except OSError as e:
+        print(f"Error checking win32 support of {runner_path}: {e}")
+    return False
+
+def find_win32_runner(self):
+    self.print_method_name()
+    """
+    Find a runner that supports win32 prefixes: default runner, System Wine, then
+    any installed runner. Returns its path, or None.
+    """
+    candidates = [self.runner, self.find_command_in_path("wine")]
+    if self.runners_dir.is_dir():
+        candidates += sorted(self.runners_dir.glob("*/bin/wine"), reverse=True)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        runner_path = Path(candidate).expanduser().absolute()
+        if self.runner_supports_win32(runner_path) and self.validate_runner(runner_path):
+            return runner_path
+    return None
+
+def show_no_win32_runner_dialog(self):
+    self.print_method_name()
+    self.show_info_dialog(
+        _("No 32-bit Runner Available"),
+        _("System Wine and the installed runners do not support 32-bit (win32) prefixes. "
+          "Download a runner without \"wow64\" in its name, or use a 64-bit prefix, "
+          "which can also run 32-bit programs.")
+    )
+
 def update_runner_path_in_script(self, script_path, new_runner):
     self.print_method_name()
     """

@@ -301,6 +301,7 @@ class WineCharmApp(Adw.Application):
             ],
             template_manager: [
                 'initialize_template', 'on_template_initialized',
+                'get_template_env_command',
                 'copy_template',
                 'on_cancel_template_init_clicked',
                 'on_cancel_template_init_dialog_response',
@@ -342,6 +343,9 @@ class WineCharmApp(Adw.Application):
             ],
             runner_manager: [
                 'get_runner',
+                'runner_supports_win32',
+                'find_win32_runner',
+                'show_no_win32_runner_dialog',
                 'update_runner_path_in_script',
                 'change_runner',
                 'on_change_runner_response',
@@ -1391,6 +1395,17 @@ class WineCharmApp(Adw.Application):
                 row,
                 _("Runner Error"),
                 _("Failed to get runner. Error: %s") % e,
+                _("Runner Error")
+            )
+            return
+
+        if self.get_template_arch(wineprefix) == "win32" and not self.runner_supports_win32(runner_path):
+            self.handle_ui_error(
+                play_stop_button,
+                row,
+                _("32-bit Prefix Not Supported"),
+                _("This program uses a 32-bit (win32) prefix, which its runner does not support. "
+                  "Change the runner to one without \"wow64\" in its name."),
                 _("Runner Error")
             )
             return
@@ -2693,6 +2708,12 @@ def main():
                     if not runner_path:
                         print("Error: System Wine executable was not found in PATH.")
                         sys.exit(1)
+
+                runner_path = Path(runner_path)
+                if app.get_template_arch(wineprefix) == "win32" and not app.runner_supports_win32(runner_path):
+                    print(f"Error: {wineprefix} is a 32-bit (win32) prefix, which {runner_path} does not support. "
+                          "Use a runner without \"wow64\" in its name.")
+                    sys.exit(1)
 
                 runner_dir = runner_path.parent.resolve()
                 path_env = f"export PATH={shlex.quote(str(runner_dir))}:$PATH"
